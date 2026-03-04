@@ -1,8 +1,8 @@
 
 oai_config = {
-    'apikey':'sk-uklURcj',
-    'apibase':"http://113.145.139.147:3001",
-    'model':"openai/gpt-5.1",
+    'apikey':'AIzaSyAQzSL-l6NAKNXxRxgqddSdK0NczqXrjqc',
+    'apibase':"https://generativelanguage.googleapis.com",
+    'model':"gemini-3-flash-preview",
     'api_mode':"chat_completions",  # optional: "chat_completions" | "responses"
     'max_retries': 2,               # optional: retries for 429/timeout/5xx
     'connect_timeout': 10,          # optional: seconds

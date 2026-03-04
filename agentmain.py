@@ -122,11 +122,113 @@ class GeneraticAgent:
 if __name__ == '__main__':
     import argparse
     from datetime import datetime
+
+    # ---- Feishu service auto-start (feishu_app.py) ----
+    # Behavior:
+    # - If 127.0.0.1:8000 is already listening, do nothing.
+    # - Otherwise, start feishu_app.py as a subprocess.
+    # - Write PID to ./temp/feishu_app.pid and logs to ./temp/feishu_app.log
+    # - On exit, precisely kill the recorded PID (if still alive).
+    def ensure_feishu_service(port: int = 8000):
+        if os.environ.get('DISABLE_FEISHU') in ('1', 'true', 'TRUE', 'yes', 'YES'):
+            print('[Feishu] DISABLE_FEISHU set; skip auto-start')
+            return None
+
+        import socket, subprocess, atexit, signal
+
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        temp_dir = os.path.join(base_dir, 'temp')
+        os.makedirs(temp_dir, exist_ok=True)
+        pid_path = os.path.join(temp_dir, 'feishu_app.pid')
+        log_path = os.path.join(temp_dir, 'feishu_app.log')
+        feishu_app_path = os.path.join(base_dir, 'feishu_app.py')
+
+        # 1) Port probe
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.3)
+        try:
+            if s.connect_ex(('127.0.0.1', port)) == 0:
+                print(f'[Feishu] 127.0.0.1:{port} already listening; skip start')
+                return None
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+        if not os.path.exists(feishu_app_path):
+            print(f'[Feishu] feishu_app.py not found: {feishu_app_path}; skip start')
+            return None
+
+        # 2) Start subprocess
+        logf = open(log_path, 'a', encoding='utf-8')
+        p = subprocess.Popen(
+            [sys.executable, feishu_app_path],
+            cwd=base_dir,
+            stdout=logf,
+            stderr=logf,
+            start_new_session=True,
+        )
+        try:
+            with open(pid_path, 'w', encoding='utf-8') as f:
+                f.write(str(p.pid))
+        except Exception as e:
+            print(f'[Feishu] write pid failed: {e}')
+
+        print(f'[Feishu] started feishu_app.py pid={p.pid}, log={log_path}')
+
+        # 3) Exit cleanup: precise kill PID
+        def _cleanup():
+            try:
+                if not os.path.exists(pid_path):
+                    return
+                pid_txt = open(pid_path, encoding='utf-8').read().strip()
+                if not pid_txt.isdigit():
+                    return
+                pid = int(pid_txt)
+
+                # If still alive, kill the whole process group (start_new_session=True)
+                try:
+                    os.kill(pid, 0)
+                except Exception:
+                    return
+
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                    time.sleep(0.2)
+                except Exception:
+                    pass
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+            finally:
+                try:
+                    os.remove(pid_path)
+                except Exception:
+                    pass
+
+        atexit.register(_cleanup)
+        return p
+
     parser = argparse.ArgumentParser()
     parser.add_argument('--scheduled', action='store_true', help='计划任务轮询模式')
     parser.add_argument('--task', metavar='IODIR', help='一次性任务模式(文件IO)')
     parser.add_argument('--llm_no', type=int, default=0, help='LLM编号')
     args = parser.parse_args()
+
+    # Auto-start Feishu service unless disabled
+    ensure_feishu_service(port=8000)
+
+    # Ensure cleanup runs on SIGTERM/SIGINT (so atexit hooks can stop feishu_app)
+    import signal
+    def _handle_term(signum, frame):
+        raise SystemExit(0)
+    try:
+        signal.signal(signal.SIGTERM, _handle_term)
+        signal.signal(signal.SIGINT, _handle_term)
+    except Exception:
+        pass
 
     agent = GeneraticAgent()
     agent.llm_no = args.llm_no
@@ -167,14 +269,24 @@ if __name__ == '__main__':
     else:
         agent.inc_out = True
         while True:
-            q = input('> ').strip()
-            if not q: continue
+            try:
+                q = input('> ').strip()
+            except EOFError:
+                # When running without an interactive stdin (e.g. started in background),
+                # keep the process alive so background services (e.g. Feishu) can continue.
+                time.sleep(3600)
+                continue
+            if not q:
+                continue
             try:
                 dq = agent.put_task(q, source='user')
                 while True:
                     item = dq.get()
-                    if 'next' in item: print(item['next'], end='', flush=True)
-                    if 'done' in item: print(); break
+                    if 'next' in item:
+                        print(item['next'], end='', flush=True)
+                    if 'done' in item:
+                        print()
+                        break
             except KeyboardInterrupt:
                 agent.abort()
                 print('\n[Interrupted]')

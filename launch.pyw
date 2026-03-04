@@ -59,6 +59,78 @@ def idle_monitor():
         except Exception as e:
             print(f'[Idle Monitor] Error: {e}')
 
+def _is_port_listening(port: int, host: str = '127.0.0.1') -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.3):
+            return True
+    except Exception:
+        return False
+
+
+def _start_ngrok_if_needed(temp_dir: str, local_port: int = 8000):
+    """Start ngrok http tunnel for local_port and write public url to temp/ngrok_url.txt.
+
+    Notes:
+    - We treat ngrok as "running" if 127.0.0.1:4040 is reachable.
+    - If ngrok is started, we keep its PID in temp/ngrok.pid and logs in temp/ngrok_live.log.
+    """
+    os.makedirs(temp_dir, exist_ok=True)
+    ngrok_url_path = os.path.join(temp_dir, 'ngrok_url.txt')
+    ngrok_pid_path = os.path.join(temp_dir, 'ngrok.pid')
+    ngrok_log_path = os.path.join(temp_dir, 'ngrok_live.log')
+
+    # If ngrok API already up, just fetch URL
+    if not _is_port_listening(4040):
+        try:
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            with open(ngrok_log_path, 'ab', buffering=0) as f:
+                ngrok_proc = subprocess.Popen(
+                    ['ngrok', 'http', str(local_port), '--log=stdout'],
+                    stdout=f,
+                    stderr=subprocess.STDOUT,
+                    creationflags=creationflags,
+                )
+            with open(ngrok_pid_path, 'w') as f:
+                f.write(str(ngrok_proc.pid))
+            atexit.register(ngrok_proc.kill)
+            print(f'[Launch] ngrok started (pid={ngrok_proc.pid})')
+        except FileNotFoundError:
+            print('[Launch][WARN] ngrok not found in PATH; skip ngrok auto-start')
+            return
+        except Exception as e:
+            print(f'[Launch][WARN] failed to start ngrok: {e}')
+            return
+
+    # Try to query public url from ngrok local API
+    public_url = None
+    try:
+        import json, urllib.request
+        for _ in range(30):
+            try:
+                with urllib.request.urlopen('http://127.0.0.1:4040/api/tunnels', timeout=1) as resp:
+                    raw = resp.read().decode('utf-8', errors='ignore')
+                data = json.loads(raw)
+                tunnels = data.get('tunnels') or []
+                if tunnels:
+                    public_url = tunnels[0].get('public_url')
+                    if public_url:
+                        break
+            except Exception:
+                time.sleep(0.2)
+    except Exception as e:
+        print(f'[Launch][WARN] cannot query ngrok api: {e}')
+
+    if public_url:
+        try:
+            with open(ngrok_url_path, 'w', encoding='utf-8') as f:
+                f.write(public_url)
+            print(f'[Launch] ngrok public url: {public_url} (saved to {ngrok_url_path})')
+        except Exception as e:
+            print(f'[Launch][WARN] failed to write ngrok_url.txt: {e}')
+    else:
+        print('[Launch][WARN] ngrok running but public_url not resolved; check temp/ngrok_live.log')
+
+
 if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser()
@@ -66,7 +138,15 @@ if __name__ == '__main__':
     parser.add_argument('--tg', action='store_true', help='启动 Telegram Bot'); 
     parser.add_argument('--no-sched', action='store_true', help='不启动计划任务调度器')
     parser.add_argument('--llm_no', type=int, default=0, help='LLM编号')
+    parser.add_argument('--no-feishu', action='store_true', help='不启动飞书相关服务(ngrok)')
     args = parser.parse_args()
+
+    # Default: start Feishu related services (ngrok -> localhost:8000)
+    if not args.no_feishu:
+        _start_ngrok_if_needed(temp_dir=os.path.join(os.path.dirname(__file__), 'temp'), local_port=8000)
+    else:
+        print('[Launch] Feishu/ngrok disabled (--no-feishu)')
+
     port = str(find_free_port()) if args.port == '0' else args.port
     print(f'[Launch] Using port {port}')
     threading.Thread(target=start_streamlit, args=(port,), daemon=True).start()
